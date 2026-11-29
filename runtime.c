@@ -513,24 +513,26 @@ Class class_setSuperclass(Class cls, Class newSuper)
 {
 	CHECK_ARG(cls);
 	CHECK_ARG(newSuper);
+
 	Class oldSuper;
-	if (Nil == cls) { return Nil; }
 
 	{
 		LOCK_RUNTIME_FOR_SCOPE();
+
+		// Resolve and initialise the new superclass (and its metaclass) if necessary.
+		objc_resolve_class(newSuper);
 
 		oldSuper = cls->super_class;
 
 		if (oldSuper == newSuper) { return newSuper; }
 
 		safe_remove_from_subclass_list(cls);
-		objc_resolve_class(newSuper);
 
 		cls->super_class = newSuper;
 
 		// The super class's subclass list is used in certain method resolution scenarios.
-		cls->sibling_class = cls->super_class->subclass_list;
-		cls->super_class->subclass_list = cls;
+		cls->sibling_class = newSuper->subclass_list;
+		newSuper->subclass_list = cls;
 
 		if (UNLIKELY(class_isMetaClass(cls)))
 		{
@@ -541,12 +543,16 @@ Class class_setSuperclass(Class cls, Class newSuper)
 		{
 			Class meta = cls->isa;
 			Class newSuperMeta = newSuper->isa;
-			// The old and new metaclasses can be the same.  If we replace the 
-			if (meta != newSuperMeta)
+			// If this is a hidden class, it doesn't have its own metaclass, it
+			// shares the metaclass of the parent.  Preserve this property.
+			if (objc_test_class_flag(cls, objc_class_flag_hidden_class))
+			{
+				cls->isa = newSuper->isa;
+			}
+			else
 			{
 				// Update the metaclass's superclass.
 				safe_remove_from_subclass_list(meta);
-				objc_resolve_class(newSuperMeta);
 
 				meta->super_class = newSuperMeta;
 				assert(meta != newSuperMeta);
@@ -705,6 +711,7 @@ static inline void safe_remove_from_subclass_list(Class cls)
 			sub = sub->sibling_class;
 		}
 	}
+	cls->sibling_class = NULL;
 }
 
 void objc_disposeClassPair(Class cls)
