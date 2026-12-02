@@ -150,14 +150,23 @@ jobs:
     strategy:
       matrix:
         # Build each combination of OS and release/debug variants
-        os: [ windows-2025 ]
         build-type: [ Release, Debug ]
-        arch: [ x64_x86, x64 ]
+        arch: [ x64_x86, x64, arm64 ]
         include:
           - arch: x64_x86
+            os: windows-2025
             flags: -m32
+            vc-tools: x86.x64
+            llvm-host: x64
           - arch: x64
+            os: windows-2025
             flags: -m64
+            vc-tools: x86.x64
+            llvm-host: x64
+          - arch: arm64
+            os: windows-11-arm
+            vc-tools: ARM64
+            llvm-host: ARM64
       # Don't abort runners if a single one fails
       fail-fast: false
     runs-on: ${{ matrix.os }}
@@ -170,7 +179,7 @@ jobs:
       run: |
         $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
         $install = & $vswhere -latest -products * `
-          -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+          -requires Microsoft.VisualStudio.Component.VC.Tools.${{ matrix.vc-tools }} `
           -property installationPath
         if (!$install) { throw "no Visual Studio with the C++ tools installed" }
         $vcvarsall = "$install\VC\Auxiliary\Build\vcvarsall.bat"
@@ -194,7 +203,12 @@ jobs:
         set ASMFLAGS=${{ matrix.flags }}
         mkdir build
         cd build
-        cmake .. -G Ninja -DTESTS=ON -DCMAKE_C_COMPILER="c:/Program Files/LLVM/bin/clang.exe" -DCMAKE_CXX_COMPILER="c:/Program Files/LLVM/bin/clang.exe" -DCMAKE_BUILD_TYPE=${{ matrix.build-type }}
+        :: Use the Clang bundled with Visual Studio rather than the one in
+        :: C:\Program Files\LLVM on the runner image, as the MSVC STL requires a
+        :: matching Clang version.
+        set "VS_CLANG=%VCINSTALLDIR%Tools\Llvm\${{ matrix.llvm-host }}\bin\clang.exe"
+        set "VS_CLANG=%VS_CLANG:\=/%"
+        cmake .. -G Ninja -DTESTS=ON -DCMAKE_C_COMPILER="%VS_CLANG%" -DCMAKE_CXX_COMPILER="%VS_CLANG%" -DCMAKE_BUILD_TYPE=${{ matrix.build-type }}
     - name: Build
       shell: cmd
       working-directory: build
