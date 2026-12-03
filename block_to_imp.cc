@@ -8,6 +8,8 @@
 #include <string.h>
 #include <assert.h>
 #include <ctype.h>
+#include <optional>
+#include <list>
 #ifndef _WIN32
 #include <unistd.h>
 #include <sys/types.h>
@@ -44,7 +46,7 @@ long pagesize(void)
 #endif // defined(_WIN32)
 
 #if defined(_WIN32) && (defined(__arm__) || defined(__aarch64__))
-    static inline void __clear_cache(void* start, void* end) {
+    static inline void __clear_cache(char* start, char* end) {
         FlushInstructionCache(GetCurrentProcess(), start, end - start);
     }
     #define clear_cache __clear_cache
@@ -113,10 +115,26 @@ static int mprotect(void *buffer, size_t len, int prot)
 #	endif
 #endif
 
+/**
+ * Data for an IMP that refers to a block.
+ */
 struct block_header
 {
-	void *block;
-	void(*fnptr)(void);
+	union
+	{
+		/**
+		 * If this is allocated, refers to the block that this IMP will invoke.
+		 */
+		void *block;
+		/**
+		 * If not allocated, refers to the index of the next block in this region.
+		 */
+		int nextFree;
+	};
+	/**
+	 * The associated block's invoke method.
+	 */
+	id(*fnptr)(id, SEL);
 	/*
 	 * On 64-bit platforms, we have 16 bytes for instructions, which ought to
 	 * be enough without padding.
@@ -139,21 +157,10 @@ struct block_header
 #endif
 };
 
-struct trampoline_set
-{
-	/*
-	* Each trampoline loads its block and target method address
-	* from the corresponding block_header
-	* (one page before the start of the block structure).
-	*
-	* Page | Description
-	*    1 | Page filled with block_header's
-	*    2 | RX buffer page
-	*/
-	char  *region;
-	struct trampoline_set *next;
-	int first_free;
-};
+/*
+ * Size of the trampoline region (in pages)
+ */
+#define TRAMPOLINE_REGION_PAGES 2
 
 
 /*
@@ -172,19 +179,7 @@ static size_t trampoline_header_per_page;
 static size_t trampoline_region_size;
 static mutex_t trampoline_lock;
 
-/*
- * Size of the trampoline region (in pages)
- */
-#define TRAMPOLINE_REGION_PAGES 2
-
-#define REGION_HEADERS_START(metadata) ((struct block_header *) metadata->region)
-#define REGION_RX_BUFFER_START(metadata) (metadata->region + trampoline_page_size)
-
-struct wx_buffer
-{
-	void *w;
-	void *x;
-};
+extern "C" {
 extern char __objc_block_trampoline;
 extern char __objc_block_trampoline_end;
 extern char __objc_block_trampoline_sret;
@@ -196,14 +191,165 @@ extern char __objc_block_trampoline_end_16;
 extern char __objc_block_trampoline_sret_16;
 extern char __objc_block_trampoline_end_sret_16;
 #endif
+}
 
 // Cache the correct trampoline region
-static void *trampoline_start;
-static void *trampoline_end;
-static void *trampoline_start_sret;
-static void *trampoline_end_sret;
+static char *trampoline_start;
+static char *trampoline_start_sret;
+/**
+ * The size of a trampoline.  This is actually a compile-time constant, we just
+ * don't have a good way of getting it from the assembly.
+ */
+static size_t trampolineSize;
 
-PRIVATE void init_trampolines(void)
+/**
+ * Class encapsulating a set of trampolines.  Each set is a pair of two pages,
+ * one of IMP trampolines and one of the data that they use to find the real
+ * targets.
+ */
+class TrampolineSet
+{
+
+
+	/*
+	 * Each trampoline loads its block and target method address
+	 * from the corresponding block_header
+	 * (one page before the start of the block structure).
+	 *
+	 * Page | Description
+	 * -----+------------------------------------------------------
+	 *    1 | Page filled with block_header's
+	 *    2 | RX page filled with trampolines that read from page 1
+	 */
+	char  *region;
+
+	/**
+	 * Index of the first free trampoline in this set.
+	 */
+	int firstFree = 0;
+
+	/**
+	 * Returns a reference to the block header at index i.
+	 */
+	struct block_header &header_at_index(int i) const
+	{
+		assert(i < trampoline_header_per_page);
+		return reinterpret_cast<struct block_header *>(region)[i];
+	}
+
+	/**
+	 * Returns the IMP at the index in this set.
+	 */
+	char *imp_at_index(int i) const
+	{
+		assert(i < trampoline_header_per_page);
+		return (region + trampoline_page_size) + (i * trampolineSize);
+	}
+
+	/**
+	 * Returns the index of `imp` within this set.  Valid if and only if `imp`
+	 * is managed by this set.
+	 */
+	int index_for_imp(IMP imp) const
+	{
+		assert(owns_imp(imp));
+		uintptr_t impsStart = reinterpret_cast<uintptr_t>(region + trampoline_page_size);
+		uintptr_t impAddress = reinterpret_cast<uintptr_t>(imp) & ~1;
+		return (impAddress - impsStart) / trampolineSize;
+	}
+
+	/**
+	 * Returns true if and only if `imp` is part of this set of trampolines.
+	 */
+	bool owns_imp(IMP imp) const
+	{
+		uintptr_t impsStart = reinterpret_cast<uintptr_t>(region + trampoline_page_size);
+		uintptr_t impsEnd = reinterpret_cast<uintptr_t>(impsStart + trampoline_page_size);
+		uintptr_t impAddress = reinterpret_cast<uintptr_t>(imp) & ~1;
+		return (impAddress >= impsStart) && (impAddress < impsEnd);
+	}
+
+	static id invalid(id self, SEL _cmd)
+	{
+		fprintf(stderr, "Invalid block method called for [%s %s]\n",
+				class_getName(object_getClass(self)), sel_getName(_cmd));
+		return nil;
+	}
+
+	public:
+	/**
+	 * Construct a trampoline set using the body of the trampoline passed as
+	 * a start address.
+	 */
+	TrampolineSet(const char *blockBodyStart)
+	{
+#if _WIN32
+		region = reinterpret_cast<char*>(VirtualAlloc(NULL, trampoline_region_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+#else
+		region = reinterpret_cast<char*>(mmap(NULL, trampoline_region_size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0));
+#endif
+		for (int i=0 ; i<trampoline_header_per_page ; i++)
+		{
+			header_at_index(i).fnptr = invalid;
+			header_at_index(i).nextFree = i+1;
+			memcpy(imp_at_index(i), blockBodyStart, trampolineSize);
+		}
+		header_at_index(trampoline_header_per_page-1).nextFree = -1;
+		char *rx_buffer_start = region + trampoline_page_size;
+		mprotect(rx_buffer_start, trampoline_page_size, PROT_READ | PROT_EXEC);
+		clear_cache(rx_buffer_start, rx_buffer_start + trampoline_page_size);
+	}
+
+	TrampolineSet(const TrampolineSet&) = delete;
+	TrampolineSet(TrampolineSet&&) = delete;
+
+	std::optional<std::pair<block_header &, char*>> allocate_block()
+	{
+		if (firstFree == -1)
+		{
+			return std::nullopt;
+		}
+		int i = firstFree;
+		firstFree = header_at_index(i).nextFree;
+		return {{header_at_index(i), imp_at_index(i)}};
+	}
+
+	/**
+	 * Attempt to free an IMP. If the IMP is associated with this set, frees it
+	 * and returns true.  Otherwise, returns false.
+	 */
+	bool free_imp(IMP imp)
+	{
+		if (!owns_imp(imp))
+		{
+			return false;
+		}
+		int index = index_for_imp(imp);
+		auto &header = header_at_index(index);
+		header.fnptr = invalid;
+		header.nextFree = firstFree;
+		firstFree = index;
+		return true;
+	}
+
+	/**
+	 * Returns the block associated with this IMP, or nil if the IMP is not
+	 * owned by this set.
+	 */
+	id block_for_imp(IMP imp) const
+	{
+		if (!owns_imp(imp))
+		{
+			return nil;
+		}
+		int index = index_for_imp(imp);
+		auto header = header_at_index(index);
+		return reinterpret_cast<id>(header.block);
+	}
+
+};
+
+PRIVATE extern "C" void init_trampolines(void)
 {
 	// Retrieve the page size
 	#if defined(__powerpc64__)
@@ -233,6 +379,9 @@ PRIVATE void init_trampolines(void)
 	assert(trampoline_page_size == 0x1000);
 #endif
 
+	char *trampoline_end;
+	char *trampoline_end_sret;
+
 	// Select the correct trampoline for our page size
 #if defined(__ARM_ARCH_ISA_A64)
 	if (trampoline_page_size == 0x4000) {
@@ -248,164 +397,93 @@ PRIVATE void init_trampolines(void)
 		trampoline_end = &__objc_block_trampoline_end;
 		trampoline_start_sret = &__objc_block_trampoline_sret;
 		trampoline_end_sret = &__objc_block_trampoline_end_sret;
-	}	
+	}
 
 	// Check that we can fit the body of the trampoline function inside a block_header
 	assert(trampoline_end - trampoline_start <= sizeof(struct block_header));
 	assert(trampoline_end_sret - trampoline_start_sret <= sizeof(struct block_header));
+	// Check that the size of the trampolines is the same for both kinds of trampoline
+	assert((trampoline_end - trampoline_start) == (trampoline_end_sret - trampoline_start_sret));
+	trampolineSize = trampoline_end - trampoline_start;
 
 	INIT_LOCK(trampoline_lock);
 }
 
-static id invalid(id self, SEL _cmd)
-{
-	fprintf(stderr, "Invalid block method called for [%s %s]\n",
-			class_getName(object_getClass(self)), sel_getName(_cmd));
-	return nil;
-}
 
-static struct trampoline_set *alloc_trampolines(char *start, char *end)
-{
-	struct trampoline_set *metadata = calloc(1, sizeof(struct trampoline_set));
-#if _WIN32
-	metadata->region = VirtualAlloc(NULL, trampoline_region_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-#else
-	metadata->region = mmap(NULL, trampoline_region_size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
-#endif
-	struct block_header *headers_start = REGION_HEADERS_START(metadata);
-	char *rx_buffer_start = REGION_RX_BUFFER_START(metadata);
-	for (int i=0 ; i<trampoline_header_per_page ; i++)
-	{
-		headers_start[i].fnptr = (void(*)(void))invalid;
-		headers_start[i].block = &headers_start[i+1].block;
-		char *block = rx_buffer_start + (i * sizeof(struct block_header));
-
-		memcpy(block, start, end-start);
-	}
-	headers_start[trampoline_header_per_page-1].block = NULL;
-	mprotect(rx_buffer_start, trampoline_page_size, PROT_READ | PROT_EXEC);
-	clear_cache(rx_buffer_start, rx_buffer_start + trampoline_page_size);
-
-	return metadata;
-}
-
-static struct trampoline_set *sret_trampolines;
-static struct trampoline_set *trampolines;
+static std::list<TrampolineSet> sret_trampolines;
+static std::list<TrampolineSet> trampolines;
 
 IMP imp_implementationWithBlock(id block)
 {
-	struct Block_layout *b = (struct Block_layout *)block;
-	void *start;
-	void *end;
-	LOCK_FOR_SCOPE(&trampoline_lock);
-	struct trampoline_set **setptr;
-
-	if ((b->flags & BLOCK_USE_SRET) == BLOCK_USE_SRET)
-	{
-		setptr = &sret_trampolines;
-		start = trampoline_start_sret;
-		end = trampoline_end_sret;
-	}
-	else
-	{
-		setptr = &trampolines;
-		start = trampoline_start;
-		end = trampoline_end;
-	}
-	size_t trampolineSize = end - start;
 	// If we don't have a trampoline intrinsic for this architecture, return a
 	// null IMP.
 	if (0 >= trampolineSize) { return 0; }
+
+	struct Block_layout *b = reinterpret_cast<struct Block_layout *>(block);
+	bool isSret = ((b->flags & BLOCK_USE_SRET) == BLOCK_USE_SRET);
+	LOCK_FOR_SCOPE(&trampoline_lock);
+	auto &list = isSret ?  sret_trampolines : trampolines;
+	auto *start = isSret ? trampoline_start_sret : trampoline_start;
+
 	block = Block_copy(block);
-	// Allocate some trampolines if this is the first time that we need to do this.
-	if (*setptr == NULL)
-	{
-		*setptr = alloc_trampolines(start, end);
-	}
-	for (struct trampoline_set *set=*setptr ; set!=NULL ; set=set->next)
-	{
-		if (set->first_free != -1)
+	auto allocate = [&](auto newBlock)
 		{
-			int i = set->first_free;
-			struct block_header *headers_start = REGION_HEADERS_START(set);
-			char *rx_buffer_start = REGION_RX_BUFFER_START(set);
-			struct block_header *h = &headers_start[i];
-			struct block_header *next = h->block;
-			set->first_free = next ? (next - headers_start) : -1;
-			assert(set->first_free < trampoline_header_per_page);
-			assert(set->first_free >= -1);
-			h->fnptr = (void(*)(void))b->invoke;
-			h->block = b;
-			uintptr_t addr = (uintptr_t)&rx_buffer_start[i*sizeof(struct block_header)];
+			auto &[header, imp] = newBlock.value();
+			header.fnptr = reinterpret_cast<decltype(header.fnptr)>(b->invoke);
+			header.block = block;
 #if (__ARM_ARCH_ISA_THUMB == 2)
 			// If the trampoline is Thumb-2 code, then we must set the low bit
 			// to 1 so that b[l]x instructions put the CPU in the correct mode.
-			addr |= 1;
+			imp += 1;
 #endif
-			return (IMP)addr;
-		}
-	}
-	UNREACHABLE("Failed to allocate block");
-}
+			return reinterpret_cast<IMP>(imp);
+		};
 
-static int indexForIMP(IMP anIMP, struct trampoline_set **setptr)
-{
-	for (struct trampoline_set *set=*setptr ; set!=NULL ; set=set->next)
+	for (auto &set : list)
 	{
-		struct block_header *headers_start = REGION_HEADERS_START(set);
-		char *rx_buffer_start = REGION_RX_BUFFER_START(set);
-		if (((char *)anIMP >= rx_buffer_start) &&
-		    ((char *)anIMP < &rx_buffer_start[trampoline_page_size]))
+		if (auto newBlock = set.allocate_block())
 		{
-			*setptr = set;
-			ptrdiff_t offset = (char *)anIMP - rx_buffer_start;
-			return offset / sizeof(struct block_header);
+			return allocate(newBlock);
 		}
 	}
-	return -1;
+	// If we didn't find space, allocate space and try again.
+	list.emplace_front(start);
+	return allocate(list.front().allocate_block());
 }
 
 id imp_getBlock(IMP anImp)
 {
 	LOCK_FOR_SCOPE(&trampoline_lock);
-	struct trampoline_set *set = trampolines;
-	int idx = indexForIMP(anImp, &set);
-	if (idx == -1)
+	for (auto &list : {&trampolines, &sret_trampolines})
 	{
-		set = sret_trampolines;
-		idx = indexForIMP(anImp, &set);
+		for (auto &set : *list)
+		{
+			if (id block = set.block_for_imp(anImp))
+			{
+				return block;
+			}
+		}
 	}
-	if (idx == -1)
-	{
-		return NULL;
-	}
-	return REGION_HEADERS_START(set)[idx].block;
+	return NULL;
 }
 
 BOOL imp_removeBlock(IMP anImp)
 {
 	LOCK_FOR_SCOPE(&trampoline_lock);
-	struct trampoline_set *set = trampolines;
-	int idx = indexForIMP(anImp, &set);
-	if (idx == -1)
+	for (auto &list : {&trampolines, &sret_trampolines})
 	{
-		set = sret_trampolines;
-		idx = indexForIMP(anImp, &set);
+		for (auto &set : *list)
+		{
+			if (set.free_imp(anImp))
+			{
+				return YES;
+			}
+		}
 	}
-	if (idx == -1)
-	{
-		return NO;
-	}
-	struct block_header *header_start = REGION_HEADERS_START(set);
-	struct block_header *h = &header_start[idx];
-	Block_release(h->block);
-	h->fnptr = (void(*)(void))invalid;
-	h->block = set->first_free == -1 ? NULL : &header_start[set->first_free];
-	set->first_free = h - header_start;
-	return YES;
+	return NO;
 }
 
-PRIVATE size_t lengthOfTypeEncoding(const char *types);
+PRIVATE extern "C" size_t lengthOfTypeEncoding(const char *types);
 
 char *block_copyIMPTypeEncoding_np(id block)
 {
