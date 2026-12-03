@@ -189,7 +189,7 @@ endif ()
 
 if (EMBEDDED_BLOCKS_RUNTIME AND NOT WASM)
 	list(APPEND libobjc_ASM_SRCS block_trampolines.S)
-	list(APPEND libobjc_C_SRCS block_to_imp.c)
+	list(APPEND libobjc_CXX_SRCS block_to_imp.cc)
 endif ()
 
 if (OLDABI_COMPAT)

@@ -21,6 +21,9 @@ __attribute__((objc_root_class))
 +(struct big)sret;
 @end
 
+#define MAX_IMPS (1<<16)
+static IMP imps[MAX_IMPS];
+static void* blocks[MAX_IMPS];
 
 int main(void)
 {
@@ -42,7 +45,7 @@ int main(void)
 	assert(imp_getBlock(imp) == (blk));
 	IMP imp2 = imp_implementationWithBlock(blk);
 	assert(imp != imp2);
-	imp_removeBlock(imp);
+	assert(imp_removeBlock(imp));
 	assert(imp_getBlock(imp) != (blk));
 
 	blk = ^(id self) {
@@ -67,5 +70,40 @@ int main(void)
 	assert(s.e == 5);
 	imp_removeBlock(imp);
 	assert(imp_getBlock(imp) != blk);
+
+	// Make sure that we can set and remove a load of blocks as IMPs
+	// Create a load of distinct blocks first
+	for (size_t i=0 ; i<MAX_IMPS ; i++)
+	{
+		blocks[i] = _Block_copy(^(id self) { return i; });
+	}
+	// Quick check that these blocks are really distinct.
+	assert(blocks[0] != blocks[1]);
+	for (size_t i=0 ; i<MAX_IMPS ; i++)
+	{
+		imps[i] = imp_implementationWithBlock(blocks[i]);
+		assert(imps[i]);
+	}
+	for (size_t i=0 ; i<MAX_IMPS ; i++)
+	{
+		assert(imp_getBlock(imps[i]) == blocks[i]);
+	}
+	// Free half of them and put them back.
+	for (size_t i=0 ; i<MAX_IMPS ; i+=2)
+	{
+		assert(imp_removeBlock(imps[i]));
+		imps[i] = imp_implementationWithBlock(blocks[i]);
+	}
+	// Check that they're correct again.
+	for (size_t i=0 ; i<MAX_IMPS ; i++)
+	{
+		assert(imp_getBlock(imps[i]) == blocks[i]);
+	}
+	// Now clean them up
+	for (size_t i=0 ; i<MAX_IMPS ; i++)
+	{
+		assert(imp_removeBlock(imps[i]));
+	}
+
 	return 0;
 }
