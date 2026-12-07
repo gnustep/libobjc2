@@ -515,7 +515,9 @@ void class_remove_from_parent(Class cls)
 	// If this is an associated-objects class, we have a back pointer, so use it.
 	if (cls && objc_test_class_flag(cls, objc_class_flag_assoc_class))
 	{
-		previous = associatedObjectClassFooter(cls)->sibling_previous;
+		auto &sibling_previous = associatedObjectClassFooter(cls)->sibling_previous;
+		previous = sibling_previous;
+		sibling_previous = nullptr;
 	}
 	else
 	{
@@ -542,12 +544,5 @@ void class_remove_from_parent(Class cls)
 	{
 		associatedObjectClassFooter(next)->sibling_previous = previous;
 	}
-
-	// Null out the previous / next pointers so that we don't leave dangling pointers.
-	if (objc_test_class_flag(cls, objc_class_flag_assoc_class))
-	{
-		associatedObjectClassFooter(cls)->sibling_previous = nullptr;
-	}
-	cls->sibling_class = nullptr;
 }
 
