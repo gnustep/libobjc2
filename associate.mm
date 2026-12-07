@@ -109,6 +109,12 @@ static struct reference* findReference(struct reference_list *list, const void *
 	}
 	return NULL;
 }
+
+static struct reference* findReferenceLocked(struct reference_list *list, const void *key) {
+	auto lock = acquire_locks_for_pointers(list);
+	return findReference(list, key);
+}
+
 static void cleanupReferenceList(struct reference_list *list)
 {
 	if (NULL == list) { return; }
@@ -161,9 +167,10 @@ static void setReference(struct reference_list *list,
 			break;
 	}
 	// While inserting into the list, we need to lock it temporarily.
-	struct reference *r = findReference(list, key);
+	struct reference *r;
 	{
 		auto lock = acquire_locks_for_pointers(list);
+		r = findReference(list, key);
 		// If there's an existing reference, then we can update it, otherwise we
 		// have to install a new one
 		if (NULL == r)
@@ -359,7 +366,7 @@ id objc_getAssociatedObject(id object, const void *key)
 	if (isSmallObject(object)) { return nil; }
 	struct reference_list *list = referenceListForObject(object, NO);
 	if (NULL == list) { return nil; }
-	struct reference *r = findReference(list, key);
+	struct reference *r = findReferenceLocked(list, key);
 	if (NULL != r)
 	{
 		return get_object_from_reference(r);
@@ -382,7 +389,7 @@ id objc_getAssociatedObject(id object, const void *key)
 			if (list != next_list)
 			{
 				list = next_list;
-				struct reference *r = findReference(list, key);
+				struct reference *r = findReferenceLocked(list, key);
 				if (NULL != r)
 				{
 					return get_object_from_reference(r);
