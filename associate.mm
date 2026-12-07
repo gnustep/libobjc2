@@ -51,7 +51,7 @@ struct reference_list
 	struct reference_list *next;
 	/**
 	 * Mutex.  Only set for the first reference list in a chain.  Used for
-	 * @syncronize().
+	 * @synchronize().
 	 */
 	mutex_t lock;
 	/**
@@ -336,6 +336,24 @@ void objc_setAssociatedObject(id object,
 	setReference(list, key, value, policy);
 }
 
+// While nearly identical to the objc_getProperty function, we need to follow
+// the association policy of the object. objc_getProperty unconditionally
+// retains and autoreleases objects.
+static id get_object_from_reference(struct reference *r)
+{
+	// Now we only need to lock if the property is atomic
+        std::unique_lock<ThinLock> g = isAtomic(r->policy) ?
+			 std::unique_lock(*lock_for_pointer(r)) : std::unique_lock<ThinLock>();
+
+	// Check if the policy is OBJC_ASSOCIATION_{RETAIN, COPY} or OBJC_ASSOCIATION_{RETAIN, COPY}_NONATOMIC (LSB set)
+	// Apple's objc4 retains and autoreleases the object under these policies
+	if (r->policy & OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+	{
+		objc_retainAutorelease((id)r->object);
+	}
+        return (id)r->object;
+}
+
 id objc_getAssociatedObject(id object, const void *key)
 {
 	if (isSmallObject(object)) { return nil; }
@@ -344,13 +362,7 @@ id objc_getAssociatedObject(id object, const void *key)
 	struct reference *r = findReference(list, key);
 	if (NULL != r)
 	{
-		// Check if the policy is OBJC_ASSOCIATION_{RETAIN, COPY} or OBJC_ASSOCIATION_{RETAIN, COPY}_NONATOMIC (LSB set)
-		// Apple's objc4 retains and autoreleases the object under these policies
-		if (r->policy & OBJC_ASSOCIATION_RETAIN_NONATOMIC)
-		{
-			objc_retainAutorelease((id)r->object);
-		}
-		return (id)r->object;
+		return get_object_from_reference(r);
 	}
 	if (class_isMetaClass(object->isa))
 	{
@@ -373,11 +385,7 @@ id objc_getAssociatedObject(id object, const void *key)
 				struct reference *r = findReference(list, key);
 				if (NULL != r)
 				{
-					if (r->policy & OBJC_ASSOCIATION_RETAIN_NONATOMIC)
-					{
-						objc_retainAutorelease((id)r->object);
-					}
-					return (id)r->object;
+					return get_object_from_reference(r);
 				}
 			}
 			cls = class_getSuperclass(cls);
