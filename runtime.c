@@ -531,8 +531,7 @@ Class class_setSuperclass(Class cls, Class newSuper)
 		cls->super_class = newSuper;
 
 		// The super class's subclass list is used in certain method resolution scenarios.
-		cls->sibling_class = newSuper->subclass_list;
-		newSuper->subclass_list = cls;
+		class_add_to_parent(cls);
 
 		if (UNLIKELY(class_isMetaClass(cls)))
 		{
@@ -559,8 +558,7 @@ Class class_setSuperclass(Class cls, Class newSuper)
 				meta->isa = newSuperMeta->isa;
 
 				// The super class's subclass list is used in certain method resolution scenarios.
-				meta->sibling_class = newSuperMeta->subclass_list;
-				newSuperMeta->subclass_list = meta;
+				class_add_to_parent(meta);
 			}
 		}
 
@@ -694,24 +692,7 @@ static inline void safe_remove_from_subclass_list(Class cls)
 {
 	// If this class hasn't been added to the class hierarchy, then this is easy
 	if (!objc_test_class_flag(cls, objc_class_flag_resolved)) { return; }
-	Class sub = cls->super_class->subclass_list;
-	if (sub == cls)
-	{
-		cls->super_class->subclass_list = cls->sibling_class;
-	}
-	else
-	{
-		while (sub != NULL)
-		{
-			if (sub->sibling_class == cls)
-			{
-				sub->sibling_class = cls->sibling_class;
-				break;
-			}
-			sub = sub->sibling_class;
-		}
-	}
-	cls->sibling_class = NULL;
+	class_remove_from_parent(cls);
 }
 
 void objc_disposeClassPair(Class cls)

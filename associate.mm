@@ -69,6 +69,31 @@ static BOOL isAtomic(uintptr_t policy)
 	return (policy & OBJC_ASSOCIATION_ATOMIC) == OBJC_ASSOCIATION_ATOMIC;
 }
 
+/**
+ * Footer for classes that are used for associated objects.
+ */
+struct AssociatedObjectFooter
+{
+	/**
+	 * Back pointer for turning the sibling list into a doubly linked list.
+	 * This allows O(1) removal.
+	 */
+	Class sibling_previous;
+	/**
+	 * Reference list.
+	 */
+	reference_list references;
+};
+
+/**
+ * Returns the footer for the class.  The class must be a hidden class.
+ */
+static AssociatedObjectFooter *associatedObjectClassFooter(Class cls)
+{
+	assert(objc_test_class_flag(cls, objc_class_flag_assoc_class));
+	return reinterpret_cast<AssociatedObjectFooter *>(object_getIndexedIvars(reinterpret_cast<id>(cls)));
+}
+
 static struct reference* findReference(struct reference_list *list, const void *key)
 {
 	while (list)
@@ -199,7 +224,7 @@ static inline Class findHiddenClass(id obj)
 static Class allocateHiddenClass(Class superclass)
 {
 	struct objc_class *newClass =
-		allocate_zeroed<struct objc_class>(sizeof(struct reference_list));
+		allocate_zeroed<struct objc_class>(sizeof(AssociatedObjectFooter));
 
 	if (Nil == newClass) { return Nil; }
 
@@ -220,10 +245,9 @@ static Class allocateHiddenClass(Class superclass)
 	// This would ideally belong in `initHiddenClassForObject`, but it's also
 	// possible to find the class after this point by traversing the class
 	// hierarchy and paths after that may attempt to acquire the lock.
-	INIT_LOCK(static_cast<struct reference_list*>(object_getIndexedIvars(reinterpret_cast<id>(newClass)))->lock);
+	INIT_LOCK(associatedObjectClassFooter(reinterpret_cast<Class>(newClass))->references.lock);
 	LOCK_RUNTIME_FOR_SCOPE();
-	newClass->sibling_class = superclass->subclass_list;
-	superclass->subclass_list = (Class)newClass;
+	class_add_to_parent(reinterpret_cast<Class>(newClass));
 
 	return (Class)newClass;
 }
@@ -250,7 +274,7 @@ static void deallocHiddenClass(id obj, SEL _cmd)
 	Class hiddenClass = findHiddenClass(obj);
 	// After calling [super dealloc], the object will no longer exist.
 	// Free the hidden class.
-	struct reference_list *list = static_cast<struct reference_list *>(object_getIndexedIvars(hiddenClass));
+	struct reference_list *list = &associatedObjectClassFooter(hiddenClass)->references;
 	DESTROY_LOCK(&list->lock);
 	cleanupReferenceList(list);
 	freeReferenceList(list->next);
@@ -259,23 +283,7 @@ static void deallocHiddenClass(id obj, SEL _cmd)
 	// We shouldn't have any subclasses left at this point
 	assert(hiddenClass->subclass_list == 0);
 	// Remove the class from the subclass list of its superclass
-	Class sub = hiddenClass->super_class->subclass_list;
-	if (sub == hiddenClass)
-	{
-		hiddenClass->super_class->subclass_list = hiddenClass->sibling_class;
-	}
-	else
-	{
-		while (sub != NULL)
-		{
-			if ((Class)sub->sibling_class == hiddenClass)
-			{
-				sub->sibling_class = hiddenClass->sibling_class;
-				break;
-			}
-			sub = sub->sibling_class;
-		}
-	}
+	class_remove_from_parent(hiddenClass);
 	obj->isa = hiddenClass->super_class;
 	// Free the introspection structures:
 	freeMethodLists(hiddenClass);
@@ -315,7 +323,7 @@ static struct reference_list* referenceListForObject(id object, BOOL create)
 			hiddenClass = initHiddenClassForObject(object);
 		}
 	}
-	return hiddenClass ? static_cast<struct reference_list*>(object_getIndexedIvars(hiddenClass)) : nullptr;
+	return hiddenClass ? &associatedObjectClassFooter(hiddenClass)->references : nullptr;
 }
 
 void objc_setAssociatedObject(id object,
@@ -358,7 +366,7 @@ id objc_getAssociatedObject(id object, const void *key)
 		}
 		if (Nil != cls)
 		{
-			struct reference_list *next_list = static_cast<struct reference_list *>(object_getIndexedIvars(cls));
+			struct reference_list *next_list = &associatedObjectClassFooter(cls)->references;
 			if (list != next_list)
 			{
 				list = next_list;
@@ -485,3 +493,56 @@ Class object_setClass(id object, Class cls)
 	}
 	return oldClass;
 }
+
+void class_add_to_parent(Class cls)
+{
+	Class superclass = cls->super_class;
+	Class next = superclass->subclass_list;
+	cls->sibling_class = next;
+	superclass->subclass_list = cls;
+	// If the next element in the list is a hidden class, add the back pointer.
+	if (next && objc_test_class_flag(next, objc_class_flag_assoc_class))
+	{
+		associatedObjectClassFooter(next)->sibling_previous = reinterpret_cast<Class>(cls);
+	}
+}
+
+void class_remove_from_parent(Class cls)
+{
+	Class superclass = cls->super_class;
+	Class previous = nullptr;
+	Class next = cls->sibling_class;
+	// If this is an associated-objects class, we have a back pointer, so use it.
+	if (cls && objc_test_class_flag(cls, objc_class_flag_assoc_class))
+	{
+		auto &sibling_previous = associatedObjectClassFooter(cls)->sibling_previous;
+		previous = sibling_previous;
+		sibling_previous = nullptr;
+	}
+	else
+	{
+		for (auto *sub = superclass->subclass_list ; sub != nullptr ; sub = sub->sibling_class)
+		{
+			if (sub->sibling_class == cls)
+			{
+				previous = sub;
+				break;
+			}
+		}
+	}
+
+	if (previous)
+	{
+		previous->sibling_class = next;
+	}
+	else
+	{
+		superclass->subclass_list = next;
+	}
+
+	if (next && objc_test_class_flag(next, objc_class_flag_assoc_class))
+	{
+		associatedObjectClassFooter(next)->sibling_previous = previous;
+	}
+}
+

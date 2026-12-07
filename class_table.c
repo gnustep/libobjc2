@@ -243,12 +243,10 @@ PRIVATE BOOL objc_resolve_class(Class cls)
 	if (Nil != cls->super_class)
 	{
 		// Set up the class links
-		cls->sibling_class = cls->super_class->subclass_list;
-		cls->super_class->subclass_list = cls;
+		class_add_to_parent(cls);
 	}
 	// Set up the metaclass links
-	meta->sibling_class = superMeta->subclass_list;
-	superMeta->subclass_list = meta;
+	class_add_to_parent(meta);
 
 	// Mark this class (and its metaclass) as resolved
 	objc_set_class_flag(cls, objc_class_flag_resolved);

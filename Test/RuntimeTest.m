@@ -57,6 +57,7 @@ __attribute__((objc_root_class))
 	if (refcount == 0)
 	{
 		object_dispose(self);
+		return;
 	}
 	refcount--;
 }
@@ -338,6 +339,18 @@ int main (int argc, const char * argv[])
   testSynchronized();
   testExceptions();
   testRegisterAlias();
+
+#define OBJECT_COUNT (1<<16)
+	static Foo* objects[OBJECT_COUNT];
+	for (int i=0 ; i<OBJECT_COUNT ; i++)
+	{
+		objects[i] = [Foo new];
+		@synchronized(objects[i]) {}
+	}
+	for (int i=0 ; i<OBJECT_COUNT ; i++)
+	{
+		[objects[i] release];
+	}
 
   return exitStatus;
 }
