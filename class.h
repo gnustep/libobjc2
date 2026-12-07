@@ -461,6 +461,16 @@ struct class_table_enumerator
  */
 PRIVATE Class class_table_next(struct class_table_enumerator *e);
 
+/**
+ * Add a class to the parent's subclass list.
+ */
+PRIVATE void class_add_to_parent(Class cls);
+
+/**
+ * Remove a class from the parent's subclass list.
+ */
+PRIVATE void class_remove_from_parent(Class cls);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif
