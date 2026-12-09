@@ -51,7 +51,7 @@ struct reference_list
 	struct reference_list *next;
 	/**
 	 * Mutex.  Only set for the first reference list in a chain.  Used for
-	 * @syncronize().
+	 * @synchronize().
 	 */
 	mutex_t lock;
 	/**
@@ -109,6 +109,12 @@ static struct reference* findReference(struct reference_list *list, const void *
 	}
 	return NULL;
 }
+
+static struct reference* findReferenceLocked(struct reference_list *list, const void *key) {
+	auto lock = acquire_locks_for_pointers(list);
+	return findReference(list, key);
+}
+
 static void cleanupReferenceList(struct reference_list *list)
 {
 	if (NULL == list) { return; }
@@ -161,9 +167,10 @@ static void setReference(struct reference_list *list,
 			break;
 	}
 	// While inserting into the list, we need to lock it temporarily.
-	struct reference *r = findReference(list, key);
+	struct reference *r;
 	{
 		auto lock = acquire_locks_for_pointers(list);
+		r = findReference(list, key);
 		// If there's an existing reference, then we can update it, otherwise we
 		// have to install a new one
 		if (NULL == r)
@@ -336,21 +343,33 @@ void objc_setAssociatedObject(id object,
 	setReference(list, key, value, policy);
 }
 
+// While nearly identical to the objc_getProperty function, we need to follow
+// the association policy of the object. objc_getProperty unconditionally
+// retains and autoreleases objects.
+static id get_object_from_reference(struct reference *r)
+{
+	// Now we only need to lock if the property is atomic
+        std::unique_lock<ThinLock> g = isAtomic(r->policy) ?
+			 std::unique_lock(*lock_for_pointer(r)) : std::unique_lock<ThinLock>();
+
+	// Check if the policy is OBJC_ASSOCIATION_{RETAIN, COPY} or OBJC_ASSOCIATION_{RETAIN, COPY}_NONATOMIC (LSB set)
+	// Apple's objc4 retains and autoreleases the object under these policies
+	if (r->policy & OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+	{
+		objc_retainAutorelease((id)r->object);
+	}
+        return (id)r->object;
+}
+
 id objc_getAssociatedObject(id object, const void *key)
 {
 	if (isSmallObject(object)) { return nil; }
 	struct reference_list *list = referenceListForObject(object, NO);
 	if (NULL == list) { return nil; }
-	struct reference *r = findReference(list, key);
+	struct reference *r = findReferenceLocked(list, key);
 	if (NULL != r)
 	{
-		// Check if the policy is OBJC_ASSOCIATION_{RETAIN, COPY} or OBJC_ASSOCIATION_{RETAIN, COPY}_NONATOMIC (LSB set)
-		// Apple's objc4 retains and autoreleases the object under these policies
-		if (r->policy & OBJC_ASSOCIATION_RETAIN_NONATOMIC)
-		{
-			objc_retainAutorelease((id)r->object);
-		}
-		return (id)r->object;
+		return get_object_from_reference(r);
 	}
 	if (class_isMetaClass(object->isa))
 	{
@@ -370,14 +389,10 @@ id objc_getAssociatedObject(id object, const void *key)
 			if (list != next_list)
 			{
 				list = next_list;
-				struct reference *r = findReference(list, key);
+				struct reference *r = findReferenceLocked(list, key);
 				if (NULL != r)
 				{
-					if (r->policy & OBJC_ASSOCIATION_RETAIN_NONATOMIC)
-					{
-						objc_retainAutorelease((id)r->object);
-					}
-					return (id)r->object;
+					return get_object_from_reference(r);
 				}
 			}
 			cls = class_getSuperclass(cls);
