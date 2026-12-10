@@ -345,11 +345,11 @@ id class_createInstance(Class cls, size_t extraBytes)
 	}
 	else
 	{
-		for (int i=0 ; i<4 ; i++)
+		for (int i=1 ; i<8 ; i++)
 		{
 			if (cls == SmallObjectClasses[i])
 			{
-				return (id)(uintptr_t)((i<<1)+1);
+				return (id)(uintptr_t)i;
 			}
 		}
 	}

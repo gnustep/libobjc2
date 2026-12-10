@@ -32,6 +32,11 @@ int main(void)
 		assert(((uintptr_t(*)(id, SEL))objc_msgSend)(obj, sel) == 42);
 #endif
 		assert(((uintptr_t(*)(id, SEL))objc_msg_lookup(obj, sel))(obj, sel) == 42);
+		assert(class_createInstance(cls, 0) == (id)tag);
+	}
+	if (sizeof(void*) == 8)
+	{
+		assert(class_createInstance(objc_getClass("NSTinyString"), 0) == (id)4);
 	}
 	return 0;
 }
