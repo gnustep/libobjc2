@@ -54,6 +54,7 @@ set(TESTS
 	hash_table_delete.c
 	hash_test.c
 	setSuperclass.m
+	SmallObjectTags.m
 	UnexpectedException.m
 )
 

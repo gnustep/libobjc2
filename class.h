@@ -395,8 +395,12 @@ void class_table_remove(Class cls);
  * their pointer.  In 32-bit mode, we have one small object class (typically
  * used for storing 31-bit signed integers.  In 64-bit mode then we can have 7,
  * because classes are guaranteed to be word aligned. 
+ *
+ * The array is indexed by the tag (the low bits of the pointer).  In 32-bit
+ * mode the one class is at index 0.  In 64-bit mode the tags are 1-7, so
+ * index 0 is unused and the array needs 8 entries.
  */
-extern Class SmallObjectClasses[7];
+extern Class SmallObjectClasses[8];
 
 static BOOL isSmallObject(id obj)
 {

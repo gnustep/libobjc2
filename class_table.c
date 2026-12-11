@@ -461,7 +461,9 @@ PRIVATE void objc_load_class(struct objc_class *class)
 	}
 }
 
-PRIVATE Class SmallObjectClasses[7];
+PRIVATE Class SmallObjectClasses[8];
+_Static_assert(sizeof(SmallObjectClasses) / sizeof(Class) > OBJC_SMALL_OBJECT_MASK,
+	"SmallObjectClasses needs an entry for every small object tag");
 
 BOOL objc_registerSmallObjectClass_np(Class class, uintptr_t mask)
 {
