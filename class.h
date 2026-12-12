@@ -313,6 +313,9 @@ enum objc_class_flags
 	 * should now point to a class, rather than a C string containing the class
 	 * name, and its subclass and sibling class links will have been assigned,
 	 * if applicable.
+	 *
+	 * Debuggers read this flag from the target's memory (LLDB's GNUstep
+	 * runtime plugin), so its value must not change.
 	 */
 	objc_class_flag_resolved = (1<<9),
 	/**
@@ -327,6 +330,9 @@ enum objc_class_flags
 	/**
 	 * This class is a hidden class (should not be registered in the class
 	 * table nor returned from object_getClass()).
+	 *
+	 * Debuggers read this flag from the target's memory (LLDB's GNUstep
+	 * runtime plugin), so its value must not change.
 	 */
 	objc_class_flag_hidden_class = (1<<12),
 	/**
@@ -395,6 +401,10 @@ void class_table_remove(Class cls);
  * their pointer.  In 32-bit mode, we have one small object class (typically
  * used for storing 31-bit signed integers.  In 64-bit mode then we can have 7,
  * because classes are guaranteed to be word aligned. 
+ *
+ * Debuggers find this array by name and index it by the tag bits of a
+ * pointer (LLDB's GNUstep runtime plugin), so its name, element type and
+ * indexing must not change.
  */
 extern Class SmallObjectClasses[7];
 
